@@ -1,0 +1,70 @@
+name: Update Data
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'   # каждые 15 минут
+  workflow_dispatch:     # Кнопка в интерфейсе
+  repository_dispatch:   # Внешний вызов через API
+    types: [trigger_sync]
+
+concurrency:
+  group: update-data
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install requests
+
+      - name: Check files before sync
+        run: |
+          echo "--- ФАЙЛЫ ПЕРЕД ЗАПУСКОМ ---"
+          ls -lh data_log.csv internet_quality_*.csv 2>/dev/null || echo "Часть файлов не найдена"
+          if [ -f data_log.csv ]; then tail -n 10 data_log.csv; fi
+          echo "----------------------------"
+
+      - name: Run sync
+        id: ts
+        continue-on-error: true
+        env:
+          TS_CHANNEL_ID: ${{ secrets.TS_CHANNEL_ID }}
+          TS_API_KEY: ${{ secrets.TS_API_KEY }}
+        run: python sync.py
+
+      - name: Sync Influx archives
+        id: influx
+        continue-on-error: true
+        env:
+          INFLUX_TOKEN: ${{ secrets.INFLUX_TOKEN }}
+        run: python sync_influx_archives.py
+
+      - name: Commit and Push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add -A -- 'data_log*.csv' 'internet_quality_*.csv' 'internet_quality_mac_*.csv' grafana
+          if git diff --staged --quiet; then
+            echo "No changes to commit"
+          else
+            git commit -m "Update archived sensor data"
+            git pull --rebase origin main
+            git push origin main
+          fi
+
+      - name: Fail if any sync failed
+        if: steps.ts.outcome == 'failure' || steps.influx.outcome == 'failure'
+        run: exit 1
