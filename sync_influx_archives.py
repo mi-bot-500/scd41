@@ -1,47 +1,84 @@
+#!/usr/bin/env python3
+
 import csv
+import hashlib
 import io
+import math
 import os
-import re
-import shutil
-import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
+
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import boto3
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from botocore.exceptions import ClientError
+
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
 
 def env(name: str, default: str = "") -> str:
-    # GitHub Actions passes "" for missing secrets/vars; treat that as unset.
     return os.getenv(name) or default
 
 
-INFLUX_URL = env("INFLUX_URL", "https://eu-central-1-1.aws.cloud2.influxdata.com")
+INFLUX_URL = env(
+    "INFLUX_URL",
+    "https://eu-central-1-1.aws.cloud2.influxdata.com",
+).rstrip("/")
+
 INFLUX_TOKEN = env("INFLUX_TOKEN")
 INFLUX_ORG = env("INFLUX_ORG", "ESP32")
-INFLUX_MEASUREMENT = env("INFLUX_MEASUREMENT", "internet_probe_raw")
-INFLUX_OVERLAP_HOURS = int(env("INFLUX_OVERLAP_HOURS", "48"))
-INFLUX_TIMEOUT = int(env("INFLUX_TIMEOUT", "300"))
-INFLUX_FULL_RESYNC = env("INFLUX_FULL_RESYNC").lower() in {"1", "true", "yes"}
+INFLUX_MEASUREMENT = env(
+    "INFLUX_MEASUREMENT",
+    "internet_probe_raw",
+)
 
-# Compact, pre-filtered files for Grafana (Infinity datasource).
-GRAFANA_FEED_DIR = env("GRAFANA_FEED_DIR", "grafana")
-GRAFANA_FEED_DAYS = int(env("GRAFANA_FEED_DAYS", "90"))
-GRAFANA_FEED_BUCKET_MINUTES = int(env("GRAFANA_FEED_BUCKET_MINUTES", "10"))
+INFLUX_OVERLAP_HOURS = int(
+    env("INFLUX_OVERLAP_HOURS", "48")
+)
 
-EXPORTS = [
-    (
-        env("INTERNET_QUALITY_BUCKET", "internet_quality"),
-        env("INTERNET_QUALITY_CSV", "internet_quality.csv"),
-    ),
-    (
-        env("INTERNET_QUALITY_MAC_BUCKET", "internet_quality_mac"),
-        env("INTERNET_QUALITY_MAC_CSV", "internet_quality_mac.csv"),
-    ),
+INFLUX_TIMEOUT = int(
+    env("INFLUX_TIMEOUT", "300")
+)
+
+INFLUX_FULL_RESYNC = (
+    env("INFLUX_FULL_RESYNC", "false").lower()
+    in {"1", "true", "yes"}
+)
+
+
+R2_ACCOUNT_ID = env("R2_ACCOUNT_ID")
+R2_ACCESS_KEY_ID = env("R2_ACCESS_KEY_ID")
+R2_SECRET_ACCESS_KEY = env("R2_SECRET_ACCESS_KEY")
+
+R2_BUCKET = env("R2_BUCKET", "esp32-mac-probe")
+R2_PREFIX = env("R2_PREFIX").strip("/")
+
+R2_ENDPOINT_URL = env(
+    "R2_ENDPOINT_URL",
+    f"https://{R2_ACCOUNT_ID}.eu.r2.cloudflarestorage.com",
+)
+
+
+BUCKETS = [
+    "internet_quality",
+    "internet_quality_mac",
 ]
 
-CSV_HEADERS = [
+
+# ============================================================
+# DATA SCHEMA
+# Must remain compatible with migrate_to_r2.py
+# ============================================================
+
+HEADERS = [
     "timestamp",
     "device",
     "dns_target",
@@ -56,657 +93,849 @@ CSV_HEADERS = [
     "tcp_connect_ms",
 ]
 
-Row = dict[str, str]
-Key = tuple[str, str, str, str, str]
-
-
-# ---------------------------------------------------------------- helpers
-
-def require_env(name: str, value: str | None) -> str:
-    if value:
-        return value
-    raise RuntimeError(f"Missing required environment variable: {name}")
-
-
-def row_key(row: Row) -> Key:
-    return (
-        row.get("timestamp", ""),
-        row.get("device", ""),
-        row.get("dns_target", ""),
-        row.get("icmp_target", ""),
-        row.get("service_host", ""),
-    )
-
-
-def parse_timestamp(value: str) -> datetime:
-    normalized = value[:-1] + "+00:00" if value.endswith("Z") else value
-    parsed = datetime.fromisoformat(normalized)
-
-    if parsed.tzinfo is None:
-        raise ValueError(f"Timestamp has no timezone: {value}")
-
-    return parsed.astimezone(timezone.utc)
-
-
-def format_timestamp(value: datetime) -> str:
-    return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def month_of(timestamp: str) -> str:
-    return parse_timestamp(timestamp).strftime("%Y-%m")
-
-
-def monthly_path(base_path: str, month: str) -> str:
-    path = Path(base_path)
-    return str(path.with_name(f"{path.stem}_{month}{path.suffix}"))
-
-
-def month_from_path(base_path: str, path: str) -> str:
-    stem = Path(base_path).stem
-    return Path(path).stem[len(stem) + 1:]
-
-
-def get_monthly_files(base_path: str) -> list[str]:
-    path = Path(base_path)
-    pattern = f"{path.stem}_????-??{path.suffix}"
-    files = []
-
-    for candidate in path.parent.glob(pattern):
-        match = re.fullmatch(
-            re.escape(path.stem) + r"_(\d{4}-\d{2})" + re.escape(path.suffix),
-            candidate.name,
-        )
-        if match:
-            try:
-                datetime.strptime(match.group(1), "%Y-%m")
-            except ValueError:
-                continue
-            files.append(str(candidate))
-
-    return sorted(files)
-
-
-def new_writer(f) -> csv.DictWriter:
-    return csv.DictWriter(f, fieldnames=CSV_HEADERS, lineterminator="\n")
-
-
-def write_csv(path: str, rows: list[Row]) -> None:
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        writer = new_writer(f)
-        writer.writeheader()
-        writer.writerows(rows)
-
-
-def row_is_valid(row: dict, expected_month: str) -> bool:
-    if None in row or any(value is None for value in row.values()):
-        return False
-
-    timestamp = row.get("timestamp", "")
-    if not timestamp:
-        return False
-
-    try:
-        return month_of(timestamp) == expected_month
-    except ValueError:
-        return False
-
-
-# ------------------------------------------------------- reading archive
-
-def inspect_csv(path: str, base_path: str) -> str:
-    if not os.path.exists(path):
-        return "missing"
-
-    if os.stat(path).st_size == 0:
-        return "invalid"
-
-    expected_month = month_from_path(base_path, path)
-    has_data = False
-
-    try:
-        with open(path, "r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-
-            if reader.fieldnames != CSV_HEADERS:
-                print(f"WARNING: Unexpected CSV header in {path}")
-                return "invalid"
-
-            for row in reader:
-                if not row_is_valid(row, expected_month):
-                    print(f"WARNING: Bad row in {path} (line {reader.line_num})")
-                    return "invalid"
-                has_data = True
-
-    except Exception as exc:
-        print(f"WARNING: Cannot inspect {path}: {exc}")
-        return "invalid"
-
-    return "current" if has_data else "invalid"
-
-
-def load_salvageable_rows(path: str, base_path: str) -> list[Row] | None:
-    """Return valid rows of a monthly file, or None if the file is unreadable."""
-    expected_month = month_from_path(base_path, path)
-
-    try:
-        with open(path, "r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            if reader.fieldnames != CSV_HEADERS:
-                return None
-            return [row for row in reader if row_is_valid(row, expected_month)]
-    except Exception as exc:
-        print(f"WARNING: Cannot read {path}: {exc}")
-        return None
-
-
-def get_last_timestamp(base_path: str) -> str | None:
-    # Files are validated to contain only rows of their own month,
-    # so the latest timestamp is always in the newest non-empty file.
-    for path in reversed(get_monthly_files(base_path)):
-        last = None
-        with open(path, "r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                timestamp = row.get("timestamp", "")
-                if timestamp and (last is None or timestamp > last):
-                    last = timestamp
-        if last:
-            return last
-    return None
-
-
-def load_recent_keys(base_path: str, start_timestamp: str) -> set[Key]:
-    start_month = month_of(start_timestamp)
-    seen_keys = set()
-
-    for path in get_monthly_files(base_path):
-        if month_from_path(base_path, path) < start_month:
-            continue
-
-        with open(path, "r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                timestamp = row.get("timestamp", "")
-                if timestamp and timestamp >= start_timestamp:
-                    seen_keys.add(row_key(row))
-
-    return seen_keys
-
-
-# ------------------------------------------------------------ influx
-
-def build_query(bucket: str, start_timestamp: str | None) -> str:
-    range_start = f'time(v: "{start_timestamp}")' if start_timestamp else "0"
-
-    return f"""from(bucket: "{bucket}")
-  |> range(start: {range_start})
-  |> filter(fn: (r) => r._measurement == "{INFLUX_MEASUREMENT}")
-  |> map(fn: (r) => ({{ r with dns_target: if exists r.dns_target then r.dns_target else r.service_host }}))
-  |> keep(columns: ["_time", "_field", "_value", "device", "dns_target", "icmp_target", "service_host"])
-  |> pivot(rowKey:["_time", "device", "dns_target", "icmp_target", "service_host"], columnKey:["_field"], valueColumn:"_value")
-  |> group(columns: [])
-  |> sort(columns: ["_time"])"""
-
-
-def run_query(bucket: str, start_timestamp: str | None) -> str:
-    org = urllib.parse.quote(INFLUX_ORG, safe="")
-    request = urllib.request.Request(
-        f"{INFLUX_URL.rstrip('/')}/api/v2/query?org={org}",
-        data=build_query(bucket, start_timestamp).encode("utf-8"),
-        headers={
-            "Authorization": f"Token {require_env('INFLUX_TOKEN', INFLUX_TOKEN)}",
-            "Accept": "application/csv",
-            "Content-Type": "application/vnd.flux",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(request, timeout=INFLUX_TIMEOUT) as response:
-            return response.read().decode("utf-8")
-    except urllib.error.HTTPError as exc:
-        body = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(
-            f"Influx query failed for {bucket}: HTTP {exc.code} {body}"
-        ) from exc
-    except urllib.error.URLError as exc:
-        raise RuntimeError(f"Influx query failed for {bucket}: {exc}") from exc
-
-
-def iter_influx_csv(payload: str, bucket: str):
-    """
-    Parse Influx CSV output. The response may contain several tables,
-    each preceded by a blank line and its own header (columns can differ).
-    Errors can arrive with HTTP 200 as a table with an "error" column.
-    """
-    header = None
-
-    for record in csv.reader(io.StringIO(payload)):
-        if not record or all(not cell for cell in record):
-            header = None
-            continue
-
-        if record[0].startswith("#"):
-            continue  # annotation rows, if any
-
-        if header is None:
-            header = record
-            if "error" in header and "_time" not in header:
-                raise RuntimeError(
-                    f"Influx returned an error for {bucket}: {payload[:1000]}"
-                )
-            continue
-
-        yield dict(zip(header, record))
-
-
-def normalize_bool(value: str) -> str:
-    lowered = value.lower()
-    if lowered == "true":
-        return "1"
-    if lowered == "false":
-        return "0"
-    return value
-
-
-def map_row(row: Row) -> Row | None:
-    timestamp = row.get("_time")
-
-    if not timestamp:
-        return None
-
-    return {
-        "timestamp": format_timestamp(parse_timestamp(timestamp)),
-        "device": row.get("device", ""),
-        "dns_target": row.get("dns_target", "") or row.get("service_host", ""),
-        "icmp_target": row.get("icmp_target", ""),
-        "service_host": row.get("service_host", ""),
-        "dns_ms": row.get("dns_ms", ""),
-        "error_code": row.get("error_code", ""),
-        "icmp_jitter_ms": row.get("icmp_jitter_ms", ""),
-        "icmp_loss_pct": row.get("icmp_loss_pct", ""),
-        "icmp_rtt_ms": row.get("icmp_rtt_ms", ""),
-        "probe_success": normalize_bool(row.get("probe_success", "")),
-        "tcp_connect_ms": row.get("tcp_connect_ms", ""),
-    }
-
-
-def fetch_rows(bucket: str, start_timestamp: str | None) -> list[Row]:
-    payload = run_query(bucket, start_timestamp)
-    rows = []
-
-    for raw_row in iter_influx_csv(payload, bucket):
-        mapped = map_row(raw_row)
-        if mapped is not None:
-            rows.append(mapped)
-
-    return rows
-
-
-def group_by_month(rows: list[Row]) -> dict[str, list[Row]]:
-    grouped = defaultdict(list)
-
-    for row in rows:
-        grouped[month_of(row["timestamp"])].append(row)
-
-    for month_rows in grouped.values():
-        month_rows.sort(key=lambda row: row["timestamp"])
-
-    return dict(grouped)
-
-
-# ------------------------------------------------------------ writing
-
-def write_full_archive(base_path: str, new_rows: list[Row]) -> int:
-    """
-    Non-destructive rebuild: rows already in the archive are kept and
-    merged with rows from Influx (Influx wins on equal keys). Months that
-    Influx no longer has (retention) are left untouched. Unreadable files
-    are renamed to *.invalid.csv instead of being deleted.
-
-    All files are prepared first, then installed; on failure the previous
-    archive is restored.
-    """
-    base = Path(base_path)
-    parent = base.parent
-    parent.mkdir(parents=True, exist_ok=True)
-
-    merged: dict[str, dict[Key, Row]] = defaultdict(dict)
-    broken_files = []
-
-    old_files = get_monthly_files(base_path)
-    for path in old_files:
-        rows = load_salvageable_rows(path, base_path)
-        if rows is None:
-            broken_files.append(path)
-            continue
-        month = month_from_path(base_path, path)
-        for row in rows:
-            merged[month][row_key(row)] = row
-
-    for row in new_rows:
-        merged[month_of(row["timestamp"])][row_key(row)] = row
-
-    with tempfile.TemporaryDirectory(prefix=".influx_sync_", dir=str(parent)) as temp_dir:
-        temp_root = Path(temp_dir)
-        staged_dir = temp_root / "staged"
-        backup_dir = temp_root / "backup"
-        staged_dir.mkdir()
-        backup_dir.mkdir()
-
-        staged_files = []
-        for month, rows_by_key in sorted(merged.items()):
-            if not rows_by_key:
-                continue
-            final_path = Path(monthly_path(base_path, month))
-            staged_path = staged_dir / final_path.name
-            month_rows = sorted(rows_by_key.values(), key=lambda r: r["timestamp"])
-            write_csv(str(staged_path), month_rows)
-            staged_files.append((staged_path, final_path, len(month_rows)))
-
-        moved_old = []
-        installed_new = []
-
-        try:
-            for old_path in old_files:
-                source = Path(old_path)
-                backup_path = backup_dir / source.name
-                os.replace(source, backup_path)
-                moved_old.append((backup_path, source))
-
-            for staged_path, final_path, _ in staged_files:
-                os.replace(staged_path, final_path)
-                installed_new.append(final_path)
-
-            # Keep unreadable files for manual inspection, out of the glob.
-            for broken in broken_files:
-                source = backup_dir / Path(broken).name
-                stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-                target = Path(broken).with_suffix(f".invalid-{stamp}{base.suffix}")
-                shutil.copy2(source, target)
-                print(f"WARNING: Unreadable file kept as {target}")
-
-        except Exception:
-            for path in installed_new:
-                if path.exists():
-                    path.unlink()
-            for backup_path, original_path in reversed(moved_old):
-                if backup_path.exists():
-                    os.replace(backup_path, original_path)
-            raise
-
-    total = 0
-    for _, final_path, count in staged_files:
-        print(f"Wrote {count} rows to {final_path}")
-        total += count
-
-    return total
-
-
-def append_monthly_rows(base_path: str, rows: list[Row]) -> int:
-    """Append via temp copy + atomic replace, so a crash never leaves a torn file."""
-    total = 0
-
-    for month, month_rows in sorted(group_by_month(rows).items()):
-        path = monthly_path(base_path, month)
-        file_exists = os.path.exists(path) and os.path.getsize(path) > 0
-
-        if file_exists and inspect_csv(path, base_path) != "current":
-            raise RuntimeError(f"Refusing to append to invalid monthly file: {path}")
-
-        directory = os.path.dirname(os.path.abspath(path))
-        fd, temp_path = tempfile.mkstemp(prefix=".append_", suffix=".csv", dir=directory)
-        os.close(fd)
-
-        try:
-            if file_exists:
-                shutil.copyfile(path, temp_path)
-                needs_newline = False
-                with open(temp_path, "rb") as f:
-                    f.seek(-1, os.SEEK_END)
-                    needs_newline = f.read(1) not in (b"\n", b"\r")
-
-            with open(temp_path, "a", encoding="utf-8", newline="") as f:
-                if file_exists and needs_newline:
-                    f.write("\n")
-                writer = new_writer(f)
-                if not file_exists:
-                    writer.writeheader()
-                writer.writerows(month_rows)
-
-            os.replace(temp_path, path)
-        finally:
-            if os.path.exists(temp_path):
-                os.unlink(temp_path)
-
-        print(f"Appended {len(month_rows)} rows to {path}")
-        total += len(month_rows)
-
-    return total
-
-
-# ------------------------------------------------------- grafana feeds
-
-METRIC_FIELDS = [
+DIMENSION_FIELDS = [
+    "device",
+    "dns_target",
+    "icmp_target",
+    "service_host",
+]
+
+NUMERIC_FIELDS = [
     "dns_ms",
     "icmp_jitter_ms",
     "icmp_loss_pct",
     "icmp_rtt_ms",
-    "probe_success",
     "tcp_connect_ms",
 ]
-FEED_HEADERS = ["timestamp", *METRIC_FIELDS, "error_code", "samples"]
+
+SCHEMA = pa.schema([
+    pa.field("timestamp", pa.timestamp("us", tz="UTC")),
+    pa.field("device", pa.string()),
+    pa.field("dns_target", pa.string()),
+    pa.field("icmp_target", pa.string()),
+    pa.field("service_host", pa.string()),
+    pa.field("dns_ms", pa.float64()),
+    pa.field("error_code", pa.string()),
+    pa.field("icmp_jitter_ms", pa.float64()),
+    pa.field("icmp_loss_pct", pa.float64()),
+    pa.field("icmp_rtt_ms", pa.float64()),
+    pa.field("probe_success", pa.bool_()),
+    pa.field("tcp_connect_ms", pa.float64()),
+])
 
 
-def safe_name(value: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]", "_", value) or "_"
+# ============================================================
+# GENERAL HELPERS
+# ============================================================
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
 
 
-def format_number(value: float) -> str:
-    text = f"{value:.3f}".rstrip("0").rstrip(".")
-    return "0" if text == "-0" else text
+def parse_timestamp(value) -> datetime:
+    if isinstance(value, datetime):
+        result = value
+    else:
+        value = str(value).strip()
+
+        if value.endswith("Z"):
+            value = value[:-1] + "+00:00"
+
+        result = datetime.fromisoformat(value)
+
+    if result.tzinfo is None:
+        result = result.replace(tzinfo=timezone.utc)
+
+    return result.astimezone(timezone.utc)
 
 
-def aggregate_error_codes(codes: list[str]) -> str:
-    present = [code for code in codes if code != ""]
-    errors = [code for code in present if code != "0"]
-    if errors:
-        # Most frequent non-zero code in the bucket.
-        return max(set(errors), key=lambda code: (errors.count(code), code))
-    return present[0] if present else ""
+def month_string(timestamp: datetime) -> str:
+    return timestamp.strftime("%Y-%m")
 
 
-def aggregate_bucket(rows: list[Row]) -> Row:
-    result = {"samples": str(len(rows))}
+def month_from_key(key: str):
+    import re
 
-    for field in METRIC_FIELDS:
-        values = []
-        for row in rows:
-            try:
-                values.append(float(row.get(field, "")))
-            except ValueError:
-                continue
-        result[field] = format_number(sum(values) / len(values)) if values else ""
+    match = re.search(
+        r"year=(\d{4})/month=(\d{2})/",
+        key,
+    )
 
-    result["error_code"] = aggregate_error_codes([r.get("error_code", "") for r in rows])
+    if not match:
+        return None
+
+    return f"{match.group(1)}-{match.group(2)}"
+
+
+def normalize_number(value):
+    if value is None or value == "":
+        return None
+
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"Invalid numeric value: {value!r}")
+
+    return result if math.isfinite(result) else None
+
+
+def normalize_bool(value):
+    if value is None or value == "":
+        return None
+
+    if isinstance(value, bool):
+        return value
+
+    value = str(value).strip().lower()
+
+    if value in {"1", "true", "yes"}:
+        return True
+
+    if value in {"0", "false", "no"}:
+        return False
+
+    raise ValueError(f"Invalid boolean value: {value!r}")
+
+
+def normalize_row(row: dict) -> dict:
+    timestamp = parse_timestamp(
+        row.get("timestamp") or row.get("_time")
+    )
+
+    result = {
+        "timestamp": timestamp,
+    }
+
+    for field in DIMENSION_FIELDS:
+        value = row.get(field)
+
+        result[field] = (
+            None if value is None or value == ""
+            else str(value)
+        )
+
+    for field in NUMERIC_FIELDS:
+        result[field] = normalize_number(row.get(field))
+
+    error_code = row.get("error_code")
+
+    result["error_code"] = (
+        None if error_code is None or error_code == ""
+        else str(error_code)
+    )
+
+    result["probe_success"] = normalize_bool(
+        row.get("probe_success")
+    )
+
     return result
 
 
-def build_grafana_feeds(bucket: str, base_path: str) -> None:
+def row_key(row: dict) -> tuple:
     """
-    Write small CSVs that Grafana reads directly from GitHub:
+    Deduplication key.
 
-      grafana/<bucket>/<device>/icmp_<icmp_target>.csv
-      grafana/<bucket>/<device>/svc_<service_host>.csv
-      grafana/<bucket>/<device>/icmp_<icmp_target>__svc_<service_host>.csv
-
-    Each file holds GRAFANA_FEED_BUCKET_MINUTES averages for the last
-    GRAFANA_FEED_DAYS days, i.e. the same filtering + mean that the
-    dashboard's Flux queries do. probe_success becomes a success ratio 0..1.
+    Timestamp precision is preserved to microseconds.
     """
-    now = datetime.now(timezone.utc)
-    window_start = format_timestamp(now - timedelta(days=GRAFANA_FEED_DAYS))
-    start_month = month_of(window_start)
-    step = GRAFANA_FEED_BUCKET_MINUTES * 60
 
-    # (device, feed name) -> bucket start -> rows
-    feeds: dict[tuple[str, str], dict[int, list[Row]]] = defaultdict(
-        lambda: defaultdict(list)
+    return (
+        row["timestamp"],
+        row.get("device"),
+        row.get("dns_target"),
+        row.get("icmp_target"),
+        row.get("service_host"),
     )
 
-    for path in get_monthly_files(base_path):
-        if month_from_path(base_path, path) < start_month:
+
+# ============================================================
+# INFLUXDB
+# ============================================================
+
+def build_flux_query(bucket: str, start: datetime) -> str:
+    start_text = start.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+    fields = [
+        "dns_ms",
+        "error_code",
+        "icmp_jitter_ms",
+        "icmp_loss_pct",
+        "icmp_rtt_ms",
+        "probe_success",
+        "tcp_connect_ms",
+    ]
+
+    field_list = ", ".join(
+        f'"{field}"' for field in fields
+    )
+
+    return f'''
+from(bucket: "{bucket}")
+    |> range(start: time(v: "{start_text}"))
+    |> filter(fn: (r) => r["_measurement"] == "{INFLUX_MEASUREMENT}")
+    |> filter(fn: (r) => contains(value: r["_field"], set: [{field_list}]))
+    |> pivot(
+        rowKey: ["_time", "device", "dns_target", "icmp_target", "service_host"],
+        columnKey: ["_field"],
+        valueColumn: "_value"
+    )
+    |> map(fn: (r) => ({{
+        r with
+        dns_target: if exists r.dns_target and r.dns_target != ""
+            then r.dns_target
+            else r.service_host
+    }}))
+    |> keep(columns: [
+        "_time",
+        "_measurement",
+        "device",
+        "dns_target",
+        "icmp_target",
+        "service_host",
+        "dns_ms",
+        "error_code",
+        "icmp_jitter_ms",
+        "icmp_loss_pct",
+        "icmp_rtt_ms",
+        "probe_success",
+        "tcp_connect_ms"
+    ])
+    |> group()
+    |> sort(columns: ["_time"])
+'''
+
+
+def parse_influx_csv(content: str) -> list:
+    """
+    Parse InfluxDB annotated CSV.
+
+    Handles:
+    - annotation rows (#datatype, #group, #default)
+    - repeated headers
+    - multiple tables
+    """
+
+    result = []
+    header = None
+
+    reader = csv.reader(io.StringIO(content))
+
+    for values in reader:
+        if not values:
             continue
-        if inspect_csv(path, base_path) != "current":
-            print(f"WARNING: Skipping invalid file for Grafana feed: {path}")
+
+        if values[0].startswith("#"):
             continue
 
-        with open(path, "r", encoding="utf-8-sig", newline="") as f:
-            for row in csv.DictReader(f):
-                timestamp = row["timestamp"]
-                if timestamp < window_start:
-                    continue
+        if "_time" in values and "_measurement" in values:
+            header = values
+            continue
 
-                epoch = int(parse_timestamp(timestamp).timestamp())
-                slot = epoch - epoch % step
-                device = row["device"]
-                icmp = row["icmp_target"]
-                svc = row["service_host"]
+        if header is None:
+            continue
 
-                names = []
-                if icmp:
-                    names.append(f"icmp_{safe_name(icmp)}")
-                if svc:
-                    names.append(f"svc_{safe_name(svc)}")
-                if icmp and svc:
-                    names.append(f"icmp_{safe_name(icmp)}__svc_{safe_name(svc)}")
+        if len(values) != len(header):
+            continue
 
-                for name in names:
-                    feeds[(device, name)][slot].append(row)
+        raw = dict(zip(header, values))
 
-    target_dir = Path(base_path).parent / GRAFANA_FEED_DIR / safe_name(bucket)
-    target_dir.parent.mkdir(parents=True, exist_ok=True)
+        if not raw.get("_time"):
+            continue
 
-    with tempfile.TemporaryDirectory(
-        prefix=".feed_", dir=str(target_dir.parent)
-    ) as temp_dir:
-        staged = Path(temp_dir) / "new"
-        staged.mkdir()
+        if raw.get("_measurement") != INFLUX_MEASUREMENT:
+            continue
 
-        for (device, name), slots in feeds.items():
-            device_dir = staged / safe_name(device or "unknown")
-            device_dir.mkdir(exist_ok=True)
+        row = {
+            "timestamp": raw.get("_time"),
+        }
 
-            with open(device_dir / f"{name}.csv", "w", encoding="utf-8", newline="") as f:
-                writer = csv.DictWriter(f, fieldnames=FEED_HEADERS, lineterminator="\n")
-                writer.writeheader()
-                for slot in sorted(slots):
-                    out = aggregate_bucket(slots[slot])
-                    out["timestamp"] = format_timestamp(
-                        datetime.fromtimestamp(slot, timezone.utc)
-                    )
-                    writer.writerow(out)
+        for field in DIMENSION_FIELDS:
+            row[field] = raw.get(field) or None
 
-        # Swap the whole directory so stale feeds (removed targets) disappear.
-        old = Path(temp_dir) / "old"
-        if target_dir.exists():
-            os.replace(target_dir, old)
-        try:
-            os.replace(staged, target_dir)
-        except Exception:
-            if old.exists():
-                os.replace(old, target_dir)
-            raise
+        for field in NUMERIC_FIELDS:
+            row[field] = raw.get(field) or None
 
-    print(f"Grafana feeds: {len(feeds)} files in {target_dir} "
-          f"(last {GRAFANA_FEED_DAYS} d, {GRAFANA_FEED_BUCKET_MINUTES} min)")
+        row["error_code"] = raw.get("error_code") or None
+        row["probe_success"] = raw.get("probe_success") or None
+
+        result.append(normalize_row(row))
+
+    return result
 
 
-# ------------------------------------------------------------ sync
+def query_influx(bucket: str, start: datetime) -> list:
+    if not INFLUX_TOKEN:
+        raise RuntimeError("INFLUX_TOKEN is not configured")
 
-def full_rebuild(bucket: str, output_path: str, reason: str) -> None:
-    print(f"Starting full export from {bucket} ({reason})")
-    rows = fetch_rows(bucket, None)
+    query = build_flux_query(bucket, start)
 
-    if not rows:
+    url = (
+        f"{INFLUX_URL}/api/v2/query?"
+        + urllib.parse.urlencode({"org": INFLUX_ORG})
+    )
+
+    request = urllib.request.Request(
+        url,
+        data=query.encode("utf-8"),
+        headers={
+            "Authorization": f"Token {INFLUX_TOKEN}",
+            "Content-Type": "application/vnd.flux",
+            "Accept": "application/csv",
+        },
+        method="POST",
+    )
+
+    print(
+        f"Querying InfluxDB bucket={bucket}, "
+        f"from={start.isoformat()}",
+        flush=True,
+    )
+
+    try:
+        with urllib.request.urlopen(
+            request,
+            timeout=INFLUX_TIMEOUT,
+        ) as response:
+            content = response.read().decode("utf-8-sig")
+
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"InfluxDB HTTP {exc.code}: {body[:2000]}"
+        ) from exc
+
+    except Exception as exc:
+        raise RuntimeError(
+            f"InfluxDB request failed: {exc}"
+        ) from exc
+
+    if content.lstrip().startswith('{"'):
+        raise RuntimeError(
+            f"InfluxDB returned an error: {content[:2000]}"
+        )
+
+    rows = parse_influx_csv(content)
+
+    print(
+        f"InfluxDB returned {len(rows):,} rows "
+        f"for {bucket}",
+        flush=True,
+    )
+
+    return rows
+
+
+# ============================================================
+# CLOUDFLARE R2
+# ============================================================
+
+def make_s3_client():
+    required = {
+        "R2_ACCOUNT_ID": R2_ACCOUNT_ID,
+        "R2_ACCESS_KEY_ID": R2_ACCESS_KEY_ID,
+        "R2_SECRET_ACCESS_KEY": R2_SECRET_ACCESS_KEY,
+    }
+
+    missing = [
+        name for name, value in required.items()
+        if not value
+    ]
+
+    if missing:
+        raise RuntimeError(
+            "Missing R2 environment variables: "
+            + ", ".join(missing)
+        )
+
+    return boto3.client(
+        "s3",
+        endpoint_url=R2_ENDPOINT_URL,
+        aws_access_key_id=R2_ACCESS_KEY_ID,
+        aws_secret_access_key=R2_SECRET_ACCESS_KEY,
+        region_name="auto",
+    )
+
+
+def object_key(dataset: str, month: str) -> str:
+    year, month_number = month.split("-")
+
+    key = (
+        f"{dataset}/"
+        f"year={year}/"
+        f"month={month_number}/"
+        f"part-000.parquet"
+    )
+
+    if R2_PREFIX:
+        key = f"{R2_PREFIX}/{key}"
+
+    return key
+
+
+def list_archive_objects(s3, dataset: str) -> list:
+    prefix = f"{dataset}/"
+
+    if R2_PREFIX:
+        prefix = f"{R2_PREFIX}/{prefix}"
+
+    paginator = s3.get_paginator("list_objects_v2")
+
+    objects = []
+
+    for page in paginator.paginate(
+        Bucket=R2_BUCKET,
+        Prefix=prefix,
+    ):
+        for item in page.get("Contents", []):
+            key = item["Key"]
+
+            if (
+                "/year=" in key
+                and "/month=" in key
+                and key.endswith(".parquet")
+            ):
+                objects.append(item)
+
+    return sorted(
+        objects,
+        key=lambda item: item["Key"],
+    )
+
+
+def download_object(s3, key: str) -> bytes:
+    response = s3.get_object(
+        Bucket=R2_BUCKET,
+        Key=key,
+    )
+
+    return response["Body"].read()
+
+
+def upload_parquet(s3, key: str, table: pa.Table):
+    buffer = io.BytesIO()
+
+    pq.write_table(
+        table,
+        buffer,
+        compression="zstd",
+        compression_level=6,
+        use_dictionary=True,
+        write_statistics=True,
+    )
+
+    data = buffer.getvalue()
+    sha256 = hashlib.sha256(data).hexdigest()
+
+    print(
+        f"Uploading {key}: "
+        f"{len(table):,} rows, "
+        f"{len(data):,} bytes",
+        flush=True,
+    )
+
+    s3.put_object(
+        Bucket=R2_BUCKET,
+        Key=key,
+        Body=data,
+        ContentType="application/vnd.apache.parquet",
+        Metadata={
+            "sha256": sha256,
+        },
+    )
+
+    # Verify by downloading the uploaded object.
+    downloaded = download_object(s3, key)
+
+    downloaded_sha256 = hashlib.sha256(
+        downloaded
+    ).hexdigest()
+
+    if downloaded_sha256 != sha256:
+        raise RuntimeError(
+            f"SHA256 verification failed for {key}"
+        )
+
+    if len(downloaded) != len(data):
+        raise RuntimeError(
+            f"Size verification failed for {key}"
+        )
+
+    print(
+        f"Verified {key}: SHA256 OK",
+        flush=True,
+    )
+
+
+# ============================================================
+# PARQUET READING
+# ============================================================
+
+def read_parquet_rows(data: bytes, key: str) -> list:
+    table = pq.read_table(
+        io.BytesIO(data)
+    )
+
+    if table.column_names != HEADERS:
+        raise RuntimeError(
+            f"Unexpected columns in {key}: "
+            f"{table.column_names}"
+        )
+
+    rows = table.to_pylist()
+
+    return [
+        normalize_row(row)
+        for row in rows
+    ]
+
+
+def read_month(s3, dataset: str, month: str) -> list:
+    key = object_key(dataset, month)
+
+    try:
+        data = download_object(s3, key)
+
+    except ClientError as exc:
+        error_code = (
+            exc.response
+            .get("Error", {})
+            .get("Code", "")
+        )
+
+        if error_code in {
+            "NoSuchKey",
+            "404",
+            "NotFound",
+        }:
+            return []
+
+        raise RuntimeError(
+            f"Cannot download existing R2 object "
+            f"{key}: {exc}"
+        ) from exc
+
+    except Exception as exc:
+        raise RuntimeError(
+            f"Cannot download existing R2 object "
+            f"{key}: {exc}"
+        ) from exc
+
+    rows = read_parquet_rows(data, key)
+
+    # Verify that the object contains only the expected month.
+    for row in rows:
+        actual_month = month_string(row["timestamp"])
+
+        if actual_month != month:
+            raise RuntimeError(
+                f"Wrong month in {key}: "
+                f"expected {month}, got {actual_month}"
+            )
+
+    return rows
+
+
+# ============================================================
+# MERGE AND DEDUPLICATION
+# ============================================================
+
+def row_content(row: dict) -> tuple:
+    """
+    Used to detect whether an existing row actually changed.
+    """
+
+    return (
+        row["timestamp"],
+        row.get("device"),
+        row.get("dns_target"),
+        row.get("icmp_target"),
+        row.get("service_host"),
+        row.get("dns_ms"),
+        row.get("error_code"),
+        row.get("icmp_jitter_ms"),
+        row.get("icmp_loss_pct"),
+        row.get("icmp_rtt_ms"),
+        row.get("probe_success"),
+        row.get("tcp_connect_ms"),
+    )
+
+
+def merge_month(
+    existing_rows: list,
+    incoming_rows: list,
+) -> tuple:
+    """
+    Existing rows are retained.
+    Incoming Influx rows replace existing rows with the same key.
+    """
+
+    merged = {
+        row_key(row): row
+        for row in existing_rows
+    }
+
+    old_count = len(merged)
+    updated = 0
+
+    for row in incoming_rows:
+        key = row_key(row)
+
+        previous = merged.get(key)
+
+        if previous is None:
+            merged[key] = row
+            updated += 1
+
+        elif row_content(previous) != row_content(row):
+            merged[key] = row
+            updated += 1
+
+    result = sorted(
+        merged.values(),
+        key=lambda row: row["timestamp"],
+    )
+
+    return result, updated, len(merged) - old_count
+
+
+def table_from_rows(rows: list) -> pa.Table:
+    return pa.Table.from_pylist(
+        rows,
+        schema=SCHEMA,
+    )
+
+
+def merge_and_upload(
+    s3,
+    dataset: str,
+    incoming_rows: list,
+):
+    by_month = defaultdict(list)
+
+    for row in incoming_rows:
+        month = month_string(row["timestamp"])
+        by_month[month].append(row)
+
+    if not by_month:
         print(
-            f"WARNING: Influx returned 0 rows for {bucket}; "
-            "archive left unchanged."
+            f"No new data for {dataset}",
+            flush=True,
         )
         return
 
-    total = write_full_archive(output_path, rows)
-    print(f"Full export completed: {len(rows)} rows fetched from {bucket}, "
-          f"{total} rows in archive")
+    for month in sorted(by_month):
+        new_rows = by_month[month]
+
+        print(
+            f"\n{dataset} / {month}: "
+            f"{len(new_rows):,} incoming rows",
+            flush=True,
+        )
+
+        existing_rows = read_month(
+            s3,
+            dataset,
+            month,
+        )
+
+        merged_rows, updated, added = merge_month(
+            existing_rows,
+            new_rows,
+        )
+
+        print(
+            f"Existing: {len(existing_rows):,}; "
+            f"added: {added:,}; "
+            f"updated: {updated:,}; "
+            f"final: {len(merged_rows):,}",
+            flush=True,
+        )
+
+        if updated == 0:
+            print(
+                "No changes. Skipping upload.",
+                flush=True,
+            )
+            continue
+
+        table = table_from_rows(merged_rows)
+
+        key = object_key(dataset, month)
+
+        upload_parquet(
+            s3,
+            key,
+            table,
+        )
 
 
-def sync_bucket(bucket: str, output_path: str) -> None:
-    monthly_files = get_monthly_files(output_path)
-    invalid_files = [
-        path for path in monthly_files
-        if inspect_csv(path, output_path) != "current"
-    ]
+# ============================================================
+# INCREMENTAL SYNC
+# ============================================================
+
+def get_latest_timestamp(
+    s3,
+    dataset: str,
+):
+    objects = list_archive_objects(
+        s3,
+        dataset,
+    )
+
+    if not objects:
+        return None
+
+    latest_object = objects[-1]
+    key = latest_object["Key"]
+
+    data = download_object(s3, key)
+
+    table = pq.read_table(
+        io.BytesIO(data),
+        columns=["timestamp"],
+    )
+
+    if table.num_rows == 0:
+        return None
+
+    timestamps = table.column(
+        "timestamp"
+    ).to_pylist()
+
+    return max(timestamps)
+
+
+def sync_bucket(s3, bucket: str):
+    print("\n" + "=" * 60)
+    print(f"SYNC: {bucket}")
+    print("=" * 60)
+
+    latest = get_latest_timestamp(
+        s3,
+        bucket,
+    )
 
     if INFLUX_FULL_RESYNC:
-        full_rebuild(bucket, output_path, "INFLUX_FULL_RESYNC is set")
-        return
-    if not monthly_files:
-        full_rebuild(bucket, output_path, "no archive yet")
-        return
-    if invalid_files:
-        full_rebuild(bucket, output_path, f"invalid files: {invalid_files}")
-        return
+        start = datetime(
+            1970, 1, 1,
+            tzinfo=timezone.utc,
+        )
 
-    last_timestamp = get_last_timestamp(output_path)
-    if last_timestamp is None:
-        full_rebuild(bucket, output_path, "archive has no timestamps")
-        return
+        print(
+            "FULL RESYNC enabled: "
+            "querying all available InfluxDB data",
+            flush=True,
+        )
 
-    overlap_start = format_timestamp(
-        parse_timestamp(last_timestamp) - timedelta(hours=INFLUX_OVERLAP_HOURS)
+    elif latest is None:
+        start = datetime(
+            1970, 1, 1,
+            tzinfo=timezone.utc,
+        )
+
+        print(
+            "No existing archive found. "
+            "Starting full initial sync.",
+            flush=True,
+        )
+
+    else:
+        start = latest - timedelta(
+            hours=INFLUX_OVERLAP_HOURS
+        )
+
+        print(
+            f"Latest archived timestamp: "
+            f"{latest.isoformat()}",
+            flush=True,
+        )
+
+        print(
+            f"Incremental sync with "
+            f"{INFLUX_OVERLAP_HOURS}-hour overlap",
+            flush=True,
+        )
+
+    incoming_rows = query_influx(
+        bucket,
+        start,
     )
 
-    seen_keys = load_recent_keys(output_path, overlap_start)
-    new_rows = []
-
-    for row in fetch_rows(bucket, overlap_start):
-        key = row_key(row)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        new_rows.append(row)
-
-    if not new_rows:
-        print(f"No new rows for {bucket}. Overlap start={overlap_start}")
+    if not incoming_rows:
+        print(
+            f"No data returned for {bucket}",
+            flush=True,
+        )
         return
 
-    total = append_monthly_rows(output_path, new_rows)
+    merge_and_upload(
+        s3,
+        bucket,
+        incoming_rows,
+    )
+
+
+# ============================================================
+# MAIN
+# ============================================================
+
+def main():
+    print("=" * 60)
+    print("InfluxDB -> Cloudflare R2 Parquet sync")
+    print("=" * 60)
+
+    print(f"R2 bucket: {R2_BUCKET}")
+    print(f"Influx org: {INFLUX_ORG}")
+    print(f"Measurement: {INFLUX_MEASUREMENT}")
+    print(f"Overlap: {INFLUX_OVERLAP_HOURS} hours")
+    print(f"Full resync: {INFLUX_FULL_RESYNC}")
+
+    s3 = make_s3_client()
+
+    # Check R2 access before starting.
+    s3.list_objects_v2(
+        Bucket=R2_BUCKET,
+        MaxKeys=1,
+    )
+
     print(
-        f"Incremental export completed: {total} new rows from {bucket}. "
-        f"Overlap start={overlap_start}"
+        "\nR2 connection successful.",
+        flush=True,
     )
 
-
-def sync() -> None:
     errors = []
 
-    for bucket, output_path in EXPORTS:
-        print(f"\n--- Syncing bucket: {bucket} ---")
+    for bucket in BUCKETS:
         try:
-            sync_bucket(bucket, output_path)
-        except Exception as exc:
-            # One failing bucket must not block the other.
-            print(f"ERROR: {bucket}: {exc}")
-            errors.append(bucket)
+            sync_bucket(
+                s3,
+                bucket,
+            )
 
-        # Rebuild feeds from whatever the archive holds, even if sync failed.
-        try:
-            build_grafana_feeds(bucket, output_path)
         except Exception as exc:
-            print(f"ERROR: Grafana feeds for {bucket}: {exc}")
-            errors.append(f"{bucket} (feeds)")
+            print(
+                f"\nERROR syncing {bucket}: {exc}",
+                flush=True,
+            )
+
+            errors.append(
+                (bucket, str(exc))
+            )
+
+    print("\n" + "=" * 60)
+    print("SYNC SUMMARY")
+    print("=" * 60)
 
     if errors:
-        raise SystemExit(f"Sync failed for: {', '.join(errors)}")
+        for bucket, error in errors:
+            print(f"FAILED: {bucket}: {error}")
+
+        raise RuntimeError(
+            f"{len(errors)} bucket(s) failed"
+        )
+
+    print("All buckets synchronized successfully.")
 
 
 if __name__ == "__main__":
-    sync()
+    main()
+    
