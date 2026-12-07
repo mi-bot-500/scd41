@@ -937,5 +937,20 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import sys
+    import traceback
+
+    exit_code = 0
+
+    try:
+        main()
+    except BaseException:
+        traceback.print_exc()
+        exit_code = 1
+    finally:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # Skip C++ static destructors: pyarrow 26 aborts at interpreter shutdown
+        # ("terminate called without an active exception").
+        os._exit(exit_code)
     
