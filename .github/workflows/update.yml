@@ -74,7 +74,7 @@ jobs:
           R2_BUCKET: esp32-mac-probe
           PYTHONFAULTHANDLER: "1"
         run: |
-          python -c "import sys, pyarrow, numpy, boto3; print('python', sys.version); print('pyarrow', pyarrow.__version__); print('numpy', numpy.__version__); print('boto3', boto3.__version__)"
+          python -c "import sys, pyarrow, boto3; print('python', sys.version); print('pyarrow', pyarrow.__version__); print('boto3', boto3.__version__)"
           python -X faulthandler sync.py
 
       - name: Sync InfluxDB archives to R2
